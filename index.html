@@ -24,7 +24,7 @@
   </h3>
   
   <label>Ваш Endpoint URL (полный адрес chat/completions):</label>
-  <input type="url" id="apiUrl" placeholder="https://example.com" />
+  <input type="url" id="apiUrl" placeholder="https://api.example.com/v1/chat/completions" />
 
   <label>API Ключ:</label>
   <input type="password" id="apiKey" placeholder="sk-..." />
@@ -37,8 +37,8 @@
 
   <script>
     const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
-    const RX_UUID      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // Телефон -> ESP32
-    const TX_UUID      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // ESP32 -> Телефон
+    const RX_UUID      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+    const TX_UUID      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 
     let rxChar = null;
     let incomingBytes = [];
@@ -51,7 +51,6 @@
       logEl.scrollTop = logEl.scrollHeight;
     }
 
-    // Безопасное сохранение настроек в память браузера
     ['apiUrl', 'apiKey', 'modelName'].forEach(id => {
       const el = document.getElementById(id);
       try {
@@ -60,11 +59,9 @@
       } catch (e) {}
     });
 
-    // Трюк против засыпания вкладки при выключенном экране iPhone
     function enableBackgroundKeepAlive() {
       if (keepAliveAudio) return;
       try {
-        // 1 секунда тишины в формате WAV
         const silentWav = "UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
         keepAliveAudio = new Audio("data:audio/wav;base64," + silentWav);
         keepAliveAudio.loop = true;
@@ -81,7 +78,6 @@
     }
 
     document.getElementById('btnConnect').onclick = async () => {
-      // Запускаем фоновый режим сразу по клику пользователя (требование iOS)
       enableBackgroundKeepAlive();
 
       try {
@@ -148,26 +144,35 @@
         return;
       }
 
+      const SYSTEM_PROMPT = `Ты — компактный экранный помощник (дисплей 160x128 пикселей, 25 символов в строке).
+Твоя задача — дать максимально точный, сжатый и понятный ответ.
+
+СТРОГИЕ ПРАВИЛА ФОРМАТИРОВАНИЯ:
+1. Никаких приветствий, вступлений и заключений (запрещено писать "Конечно!", "Вот решение:", "Надеюсь, это поможет"). Сразу суть.
+2. ЗАПРЕЩЕН Markdown: не используй звёздочки (**), решётки (#), обратные кавычки (\`) и длинные тире.
+3. ЗАПРЕЩЕН LaTeX: пиши формулы простым текстом (например: x^2, sqrt(x), a/b, !=, <=, >=, *).
+4. Для задач и тестов: сначала напиши "ОТВЕТ: <краткий ответ>", затем с новой строки в 2-4 коротких шага суть решения.
+5. Для вопросов по теории: дай суть в 3-5 коротких предложениях или нумерованным списком (1. ... 2. ...).
+6. Отвечай строго на русском языке.`;
+
       const decodedStr = new TextDecoder().decode(dataBytes);
       let messages = [];
 
-      // Обработка тестового запроса (пока камера не подключена)
       if (decodedStr.startsWith("MOCK_CAMERA_FRAME:")) {
         const question = decodedStr.replace("MOCK_CAMERA_FRAME:", "");
         messages = [
-          { role: "system", content: "Ты шпаргалка на экране 160x128 пикселей. Пиши максимально кратко, по делу, без markdown-символов (звёздочек и решёток)." },
+          { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: question }
         ];
       } else {
-        // Обработка реального JPEG с камеры
         let binary = '';
         for (let i = 0; i < dataBytes.byteLength; i++) binary += String.fromCharCode(dataBytes[i]);
         const base64Image = btoa(binary);
 
         messages = [
-          { role: "system", content: "Ты шпаргалка на экране 160x128 пикселей. Распознай задание на фото и напиши только краткий ход решения и ответ без markdown." },
+          { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: [
-              { type: "text", text: "Реши задачу с фото максимально кратко." },
+              { type: "text", text: "Распознай текст/задание на изображении и дай решение по правилам." },
               { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64Image}` } }
             ]
           }
@@ -193,7 +198,8 @@
           throw new Error(json.error?.message || `HTTP ${res.status}`);
         }
 
-        const answer = json.choices?.[0]?.message?.content || "Пустой ответ от ИИ";
+        const rawAnswer = json.choices?.[0]?.message?.content || "Пустой ответ от ИИ";
+        const answer = rawAnswer.replace(/[*#`]/g, '').trim();
         log("Ответ ИИ:\n" + answer);
         await sendTextToESP(answer);
       } catch (e) {
@@ -207,7 +213,6 @@
       const encoder = new TextEncoder();
       
       await rxChar.writeValue(encoder.encode("<START>"));
-      // Режем по 15 символов, чтобы пакеты UTF-8 гарантированно проходили через BLE на iOS
       for (let i = 0; i < text.length; i += 15) {
         const chunk = text.slice(i, i + 15);
         await rxChar.writeValue(encoder.encode(chunk));
