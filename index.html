@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>ESP32-S3 AI Bridge</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0d0d0d; color: #eee; padding: 16px; max-width: 500px; margin: auto; }
+    h3 { margin-top: 0; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 11px; padding: 3px 8px; border-radius: 12px; background: #2c2c2e; color: #8e8e93; }
+    .badge.active { background: #1e4620; color: #4cd964; }
+    input, button { width: 100%; padding: 12px; margin: 5px 0 12px; border-radius: 10px; border: 1px solid #333; background: #1c1c1e; color: #fff; font-size: 16px; box-sizing: border-box; }
+    button { background: #0a84ff; border: none; font-weight: 600; cursor: pointer; transition: 0.2s; }
+    button:active { opacity: 0.8; }
+    button:disabled { background: #2c2c2e; color: #636366; cursor: not-allowed; }
+    label { font-size: 12px; color: #8e8e93; display: block; }
+    #log { background: #000; padding: 10px; border-radius: 10px; height: 240px; overflow-y: auto; font-family: monospace; font-size: 12px; white-space: pre-wrap; border: 1px solid #2c2c2e; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <h3>
+    <span>ESP32-S3 AI Шлюз</span>
+    <span id="bgBadge" class="badge">Фон: выкл</span>
+  </h3>
+  
+  <label>Ваш Endpoint URL (полный адрес chat/completions):</label>
+  <input type="url" id="apiUrl" placeholder="https://example.com" />
+
+  <label>API Ключ:</label>
+  <input type="password" id="apiKey" placeholder="sk-..." />
+
+  <label>Модель (Vision для фото или обычная для теста):</label>
+  <input type="text" id="modelName" placeholder="gpt-4o-mini" />
+
+  <button id="btnConnect">Подключиться к ESP32-S3</button>
+  <div id="log">Готов. Откройте страницу в Bluefy на iPhone.\n</div>
+
+  <script>
+    const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+    const RX_UUID      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // Телефон -> ESP32
+    const TX_UUID      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // ESP32 -> Телефон
+
+    let rxChar = null;
+    let incomingBytes = [];
+    let isReceivingImage = false;
+    let keepAliveAudio = null;
+
+    const logEl = document.getElementById('log');
+    function log(msg) {
+      logEl.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    // Безопасное сохранение настроек в память браузера
+    ['apiUrl', 'apiKey', 'modelName'].forEach(id => {
+      const el = document.getElementById(id);
+      try {
+        el.value = localStorage.getItem('esp_bridge_' + id) || '';
+        el.addEventListener('input', () => localStorage.setItem('esp_bridge_' + id, el.value.trim()));
+      } catch (e) {}
+    });
+
+    // Трюк против засыпания вкладки при выключенном экране iPhone
+    function enableBackgroundKeepAlive() {
+      if (keepAliveAudio) return;
+      try {
+        // 1 секунда тишины в формате WAV
+        const silentWav = "UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+        keepAliveAudio = new Audio("data:audio/wav;base64," + silentWav);
+        keepAliveAudio.loop = true;
+        keepAliveAudio.volume = 0.01;
+        keepAliveAudio.play().then(() => {
+          const badge = document.getElementById('bgBadge');
+          badge.textContent = "Фон: активен";
+          badge.classList.add('active');
+          log("Фоновый режим iOS активирован (можно гасить экран).");
+        }).catch(err => {
+          log("Предупреждение фона: " + err.message);
+        });
+      } catch (e) {}
+    }
+
+    document.getElementById('btnConnect').onclick = async () => {
+      // Запускаем фоновый режим сразу по клику пользователя (требование iOS)
+      enableBackgroundKeepAlive();
+
+      try {
+        log("Поиск ESP32-S3-Helper...");
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "ESP32-S3-Helper" }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        device.addEventListener('gattserverdisconnected', () => {
+          log("ВНИМАНИЕ: Связь с ESP32 разорвана!");
+          document.getElementById('btnConnect').disabled = false;
+          document.getElementById('btnConnect').textContent = "Переподключиться к ESP32-S3";
+        });
+
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        rxChar = await service.getCharacteristic(RX_UUID);
+        const txChar = await service.getCharacteristic(TX_UUID);
+
+        await txChar.startNotifications();
+        txChar.addEventListener('characteristicvaluechanged', handleIncomingBLE);
+
+        log("Подключено! Нажмите кнопку 1 (GPIO 4) на плате.");
+        document.getElementById('btnConnect').disabled = true;
+        document.getElementById('btnConnect').textContent = "Подключено к ESP32-S3";
+      } catch (err) {
+        log("Ошибка BLE: " + err);
+      }
+    };
+
+    async function handleIncomingBLE(event) {
+      const value = new Uint8Array(event.target.value.buffer);
+      const text = new TextDecoder().decode(value);
+
+      if (text.startsWith("IMG_START:")) {
+        incomingBytes = [];
+        isReceivingImage = true;
+        log("Приём кадра с ESP32...");
+        return;
+      }
+
+      if (text === "IMG_END") {
+        isReceivingImage = false;
+        const fullData = new Uint8Array(incomingBytes);
+        log(`Кадр получен (${fullData.length} байт). Запрос в нейросеть...`);
+        await processWithAI(fullData);
+        return;
+      }
+
+      if (isReceivingImage) {
+        incomingBytes.push(...value);
+      }
+    }
+
+    async function processWithAI(dataBytes) {
+      const targetUrl = document.getElementById('apiUrl').value.trim();
+      const apiKey    = document.getElementById('apiKey').value.trim();
+      const model     = document.getElementById('modelName').value.trim();
+
+      if (!targetUrl || !apiKey || !model) {
+        log("ОШИБКА: Не заполнены URL, ключ или модель!");
+        await sendTextToESP("Ошибка: заполните поля на iPhone.");
+        return;
+      }
+
+      const decodedStr = new TextDecoder().decode(dataBytes);
+      let messages = [];
+
+      // Обработка тестового запроса (пока камера не подключена)
+      if (decodedStr.startsWith("MOCK_CAMERA_FRAME:")) {
+        const question = decodedStr.replace("MOCK_CAMERA_FRAME:", "");
+        messages = [
+          { role: "system", content: "Ты шпаргалка на экране 160x128 пикселей. Пиши максимально кратко, по делу, без markdown-символов (звёздочек и решёток)." },
+          { role: "user", content: question }
+        ];
+      } else {
+        // Обработка реального JPEG с камеры
+        let binary = '';
+        for (let i = 0; i < dataBytes.byteLength; i++) binary += String.fromCharCode(dataBytes[i]);
+        const base64Image = btoa(binary);
+
+        messages = [
+          { role: "system", content: "Ты шпаргалка на экране 160x128 пикселей. Распознай задание на фото и напиши только краткий ход решения и ответ без markdown." },
+          { role: "user", content: [
+              { type: "text", text: "Реши задачу с фото максимально кратко." },
+              { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64Image}` } }
+            ]
+          }
+        ];
+      }
+
+      try {
+        const res = await fetch(targetUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model: model,
+            messages: messages,
+            max_tokens: 350
+          })
+        });
+
+        const json = await res.json();
+        if (!res.ok) {
+          throw new Error(json.error?.message || `HTTP ${res.status}`);
+        }
+
+        const answer = json.choices?.[0]?.message?.content || "Пустой ответ от ИИ";
+        log("Ответ ИИ:\n" + answer);
+        await sendTextToESP(answer);
+      } catch (e) {
+        log("Ошибка запроса: " + e.message);
+        await sendTextToESP("Ошибка сети/CORS: " + e.message);
+      }
+    }
+
+    async function sendTextToESP(text) {
+      if (!rxChar) return;
+      const encoder = new TextEncoder();
+      
+      await rxChar.writeValue(encoder.encode("<START>"));
+      // Режем по 15 символов, чтобы пакеты UTF-8 гарантированно проходили через BLE на iOS
+      for (let i = 0; i < text.length; i += 15) {
+        const chunk = text.slice(i, i + 15);
+        await rxChar.writeValue(encoder.encode(chunk));
+        await new Promise(r => setTimeout(r, 25));
+      }
+      await rxChar.writeValue(encoder.encode("<END>"));
+      log("Ответ отправлен на дисплей ESP32!");
+    }
+  </script>
+</body>
+</html>
